@@ -16,6 +16,12 @@
      拼出的编码比 86 编码长时截取到 86 编码长度；比 86 短时直接采用并
      更新长度；缺单字编码的列入人工处理清单。
    wubi98_code_length 默认等于 wubi86_code_length，采用更短编码时会随之更新。
+3. 读取 data/wanxiang-dict/*.dict.yaml（万象词库），按词把权重写入
+   wubi_dict.wanxiang_weight；万象词库中没有的词留空（NULL）。
+4. 计算 wubi_dict.fixed（修正后的权重）：对同一个 wubi98_code 的所有词条，
+   按 wanxiang_weight 从大到小排序，万象权重最大的编号 n（组内词条数），
+   最小的编号 1，即越常用 fixed 越大。
+   权重为空的排在同组末尾，权重相同按行号；无 98 编码的词条 fixed 为 NULL。
 
 人工处理清单会打印到终端，并写入数据库同目录的 wubi98_manual.txt。
 
@@ -41,6 +47,10 @@ CHARS_FILENAME = "98五笔单字表-【单义】.txt"
 DICT_FILENAME = "wubi86_jidian.dict.txt"
 MANUAL_FILENAME = "wubi98_manual.txt"
 
+# 万象词库目录（相对 data 目录），目录内所有 *.dict.yaml 都会读取
+WANXIANG_DIRNAME = "wanxiang-dict"
+WANXIANG_GLOB = "*.dict.yaml"
+
 # 词库中个别行缺少权重列（如「蹒跚\tkhkh」），按 Rime 的默认权重处理。
 DEFAULT_WEIGHT = 1
 
@@ -63,11 +73,31 @@ CREATE TABLE wubi_dict (
     wubi86_code        TEXT    NOT NULL,
     wubi86_code_length INTEGER NOT NULL,
     wubi98_code        TEXT,
-    wubi98_code_length INTEGER
+    wubi98_code_length INTEGER,
+    wanxiang_weight    INTEGER,
+    fixed              INTEGER
 );
 
 CREATE INDEX idx_wubi98_code_word_len
     ON wubi98_code (word, wubi98_code_length);
+"""
+
+# 同一个 98 编码下的词条按万象权重从大到小依次编号 n、n-1、…、1 作为 fixed，
+# 万象权重最大的 fixed 最大（组内词条数），越常用权重越高。
+# SQLite 的 ORDER BY ... DESC 会把 NULL 排在同组末尾，对应的 fixed 最小。
+FIXED_SQL = """
+WITH ranked AS (
+    SELECT ID,
+           ROW_NUMBER() OVER (
+               PARTITION BY wubi98_code
+               ORDER BY wanxiang_weight DESC, line_number, ID
+           ) AS position,
+           COUNT(*) OVER (PARTITION BY wubi98_code) AS total
+    FROM wubi_dict
+    WHERE wubi98_code IS NOT NULL
+)
+UPDATE wubi_dict
+SET fixed = (SELECT total - position + 1 FROM ranked WHERE ranked.ID = wubi_dict.ID);
 """
 
 # (类型, 行号, 字/词, 86 编码, 目标长度, 说明)
@@ -161,7 +191,68 @@ def make_word_code(
     return "".join(pieces), ""
 
 
-def build_wubi_dict(conn: sqlite3.Connection, path: Path) -> list[ManualItem]:
+def load_wanxiang_weights(paths: list[Path]) -> dict[str, int]:
+    """读取万象词库，返回 {词: 权重}。
+
+    词库为 Rime 词库格式：`...` 之后是「词<TAB>拼音<TAB>权重」词条。
+    权重缺失或无法解析的词跳过；同一个词出现在多个文件时取最大权重。
+    """
+    weights: dict[str, int] = {}
+    stats: Counter[str] = Counter()
+
+    for path in paths:
+        in_body = False
+        count = 0
+        for _line_number, line in iter_data_lines(path):
+            if not in_body:
+                # `...` 之前的 YAML 头部（name/version/sort 等）跳过
+                if line.strip() == "...":
+                    in_body = True
+                continue
+
+            fields = line.split("\t")
+            word = fields[0].strip()
+            if not word:
+                stats["empty_word"] += 1
+                continue
+            # 词条可以只有词和拼音（缺权重），这类词无法取权重
+            if len(fields) < 3:
+                stats["no_weight"] += 1
+                continue
+            try:
+                weight = int(fields[2])
+            except ValueError:
+                stats["weight_invalid"] += 1
+                continue
+
+            count += 1
+            previous = weights.get(word)
+            if previous is None:
+                weights[word] = weight
+            else:
+                stats["duplicate"] += 1
+                weights[word] = max(previous, weight)
+
+        print(f"      万象词库 {path.name}: 词条 {count} 个")
+
+    skipped = stats["empty_word"] + stats["no_weight"] + stats["weight_invalid"]
+    if not paths:
+        print(
+            f"      未找到万象词库（{WANXIANG_DIRNAME}/{WANXIANG_GLOB}），"
+            "wanxiang_weight 全部留空"
+        )
+    elif skipped:
+        print(f"      万象词库跳过 {skipped} 行无效词条")
+    if stats["duplicate"]:
+        print(f"      万象词库重复词 {stats['duplicate']} 个，取最大权重")
+    return weights
+
+
+def build_wubi_dict(
+    conn: sqlite3.Connection,
+    path: Path,
+    wanxiang_weights: dict[str, int],
+) -> list[ManualItem]:
     """把 86 版词库写入 wubi_dict 表，并按规则补充 98 版编码。"""
     index = load_wubi98_index(conn)
     rows = []
@@ -254,6 +345,11 @@ def build_wubi_dict(conn: sqlite3.Connection, path: Path) -> list[ManualItem]:
                 wubi98_code_length = len(word_code)
                 stats["word_generated"] += 1
 
+        # 万象权重按词匹配，同一个词的多个编码共用同一权重
+        wanxiang_weight = wanxiang_weights.get(word)
+        if wanxiang_weight is not None:
+            stats["wanxiang_filled"] += 1
+
         # 行号 -> ID / line_number；通常 wubi98_code_length = wubi86_code_length，
         # 采用更短的 98 编码时会更新为实际长度
         rows.append(
@@ -266,15 +362,24 @@ def build_wubi_dict(conn: sqlite3.Connection, path: Path) -> list[ManualItem]:
                 wubi86_code_length,
                 wubi98_code,
                 wubi98_code_length,
+                wanxiang_weight,
+                None,  # fixed，插入后统一计算
             )
         )
 
     conn.executemany(
         "INSERT INTO wubi_dict (ID, word, line_number, weight,"
-        " wubi86_code, wubi86_code_length, wubi98_code, wubi98_code_length)"
-        " VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
+        " wubi86_code, wubi86_code_length, wubi98_code, wubi98_code_length,"
+        " wanxiang_weight, fixed)"
+        " VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
         rows,
     )
+    conn.execute(FIXED_SQL)
+
+    fixed_rows, fixed_groups, max_fixed = conn.execute(
+        "SELECT COUNT(fixed), COUNT(DISTINCT wubi98_code), MAX(fixed)"
+        " FROM wubi_dict"
+    ).fetchone()
 
     print(f"[2/3] 词库：写入 {len(rows)} 行")
     print(
@@ -286,6 +391,14 @@ def build_wubi_dict(conn: sqlite3.Connection, path: Path) -> list[ManualItem]:
     print(
         f"      多字词拼出 98 编码 {stats['word_generated']} 行"
         f"（截取 {stats['word_truncated']}，采用更短 {stats['word_shorter']}）"
+    )
+    print(
+        f"      填入万象权重 {stats['wanxiang_filled']} 行"
+        f"（留空 {len(rows) - stats['wanxiang_filled']} 行）"
+    )
+    print(
+        f"      修正权重 fixed：{fixed_rows} 行，{fixed_groups} 个编码分组"
+        f"（最大一组 {max_fixed} 条）"
     )
     if stats["stem_ignored"]:
         print(f"      忽略附加的 stem 列 {stats['stem_ignored']} 行")
@@ -350,6 +463,11 @@ def main(argv: list[str] | None = None) -> int:
         if not path.is_file():
             parser.error(f"找不到输入文件: {path}")
 
+    wanxiang_paths = sorted(
+        (args.data_dir / WANXIANG_DIRNAME).glob(WANXIANG_GLOB)
+    )
+    wanxiang_weights = load_wanxiang_weights(wanxiang_paths)
+
     args.db.parent.mkdir(parents=True, exist_ok=True)
     report_path = args.db.with_name(MANUAL_FILENAME)
     conn = sqlite3.connect(args.db)
@@ -357,7 +475,7 @@ def main(argv: list[str] | None = None) -> int:
         with conn:  # 单事务，失败自动回滚
             conn.executescript(SCHEMA_SQL)
             build_wubi98_code(conn, chars_path)
-            manual = build_wubi_dict(conn, dict_path)
+            manual = build_wubi_dict(conn, dict_path, wanxiang_weights)
     finally:
         conn.close()
 

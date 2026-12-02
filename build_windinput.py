@@ -33,9 +33,12 @@ DICT_PLACEHOLDER = "{{dict}}"
 
 
 def iter_dict_rows(conn: sqlite3.Connection):
-    """按 line_number 升序产出 (字/词, 98 版编码, 权重)，跳过无编码的词条。"""
+    """按 line_number 升序产出 (字/词, 98 版编码, 权重)，跳过无编码的词条。
+
+    输出权重 = weight * 10 + fixed（fixed 为同 98 编码下的万象排序）。"""
     rows = conn.execute(
-        "SELECT word, wubi98_code, weight FROM wubi_dict"
+        "SELECT word, wubi98_code, weight * 10 + COALESCE(fixed, 0)"
+        " FROM wubi_dict"
         " WHERE wubi98_code IS NOT NULL AND wubi98_code <> ''"
         " ORDER BY line_number, ID"
     )
