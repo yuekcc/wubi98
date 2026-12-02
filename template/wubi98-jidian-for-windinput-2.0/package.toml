@@ -1,0 +1,15 @@
+[package]
+format_version = 2
+app_version = "0.1.0"
+platform = "windows"
+created_at = "2026-10-11T21:52:23.819840100+08:00"
+title = ""
+description = ""
+
+[schema]
+id = "wubi98_jidian"
+version = "1.0"
+
+[refs]
+system = []
+missing = []

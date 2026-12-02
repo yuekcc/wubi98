@@ -1,0 +1,15 @@
+[schema]
+id = "wubi98_jidian_pinyin"
+name = "98版极点五笔拼音"
+icon_label = "中"
+version = "2.0.0"
+description = "98版极点五笔+拼音混合输入方案，五笔优先，拼音补充"
+
+[engine]
+type = "mixed"
+
+# 仅引擎固定参数（方案构成 + 内部权重基线）；融合策略走全局 [schema.mix]。
+[engine.mixed]
+primary_schema = "wubi98_jidian"
+secondary_schema = "pinyin"
+codetable_weight_boost = 10000000

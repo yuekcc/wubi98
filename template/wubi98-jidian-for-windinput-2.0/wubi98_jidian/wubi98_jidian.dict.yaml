@@ -1,0 +1,13 @@
+# Rime dictionary
+# encoding: utf-8
+#
+---
+name: wubi98_jidian
+version: "20261202"
+columns:
+  - text
+  - code
+  - weight
+...
+# 格式：<字>\t<编码>\t<权重>
+{{dict}}
