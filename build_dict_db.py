@@ -21,9 +21,14 @@
    只处理 data/通用规范用字清单/gsc_level_1.txt 中的一级字。
    新行的 weight 默认 10，line_number / wubi86_code / wanxiang_weight
    沿用来源行（同一个字中先出现的、编码足够长的那行）。
-3. 读取 data/wanxiang-dict/*.dict.yaml（万象词库），按词把权重写入
+3. 读取 data/it/words.txt（自定义的计算机领域词表，每行一个词），补出 98 版
+   编码后追加到 wubi_dict：多字词按上面的拼码规则生成，单字取 98 表的全码。
+   领域词没有 86 版编码（wubi86_code 留空），weight 用 DOMAIN_WEIGHT，
+   line_number 接在基础词库之后；已经有 98 编码的词跳过，无法编码的列入
+   人工处理清单。
+4. 读取 data/wanxiang-dict/*.dict.yaml（万象词库），按词把权重写入
    wubi_dict.wanxiang_weight；万象词库中没有的词留空（NULL）。
-4. 计算 wubi_dict.fixed（修正后的权重）：对同一个 wubi98_code 的所有词条，
+5. 计算 wubi_dict.fixed（修正后的权重）：对同一个 wubi98_code 的所有词条，
    按 wanxiang_weight 从大到小排序，万象权重最大的编号 n（组内词条数），
    最小的编号 1，即越常用 fixed 越大。
    权重为空的排在同组末尾，权重相同按行号；无 98 编码的词条 fixed 为 NULL。
@@ -52,6 +57,9 @@ CHARS_FILENAME = "98五笔单字表-【单义】.txt"
 DICT_FILENAME = "wubi86_jidian.dict.txt"
 MANUAL_FILENAME = "wubi98_manual.txt"
 
+# 自定义领域词表（相对 data 目录），每行一个词，构建时补出 98 版编码
+DOMAIN_PATH = Path("it") / "words.txt"
+
 # 简码只对《通用规范汉字表》一级字生成
 GSC_LEVEL1_PATH = Path("通用规范用字清单") / "gsc_level_1.txt"
 
@@ -65,6 +73,9 @@ DEFAULT_WEIGHT = 1
 # 为单字生成简码时使用的默认权重，以及简码最短长度（2 键起）。
 SHORT_CODE_WEIGHT = 10
 SHORT_CODE_MIN_LENGTH = 2
+
+# 领域词的默认权重；同一个 98 编码下仍由万象权重决定 fixed 排序。
+DOMAIN_WEIGHT = 10
 
 SCHEMA_SQL = """
 DROP TABLE IF EXISTS wubi_dict;
@@ -82,8 +93,8 @@ CREATE TABLE wubi_dict (
     word               TEXT    NOT NULL,
     line_number        INTEGER NOT NULL,
     weight             INTEGER NOT NULL,
-    wubi86_code        TEXT    NOT NULL,
-    wubi86_code_length INTEGER NOT NULL,
+    wubi86_code        TEXT,
+    wubi86_code_length INTEGER,
     wubi98_code        TEXT,
     wubi98_code_length INTEGER,
     wanxiang_weight    INTEGER,
@@ -203,6 +214,42 @@ def make_word_code(
     return "".join(pieces), ""
 
 
+def resolve_single_code(
+    index: dict[str, dict[int, str]], word: str, target_length: int
+) -> tuple[str | None, int, str]:
+    """给单字取 98 版编码，返回 (编码, 编码长度, 结果)。
+
+    结果取值：同长度查表 lookup > 截取更长的编码 truncated > 采用更短的
+    全码 shorter；完全没有编码时返回 (None, 目标长度, "missing")。
+    """
+    codes = index.get(word)
+    if not codes:
+        return None, target_length, "missing"
+    code = codes.get(target_length)
+    if code is not None:
+        return code, target_length, "lookup"
+    full_code = codes[max(codes)]  # 最长编码即该字的全码
+    if len(full_code) > target_length:
+        return full_code[:target_length], target_length, "truncated"
+    return full_code, len(full_code), "shorter"
+
+
+def make_domain_code(
+    index: dict[str, dict[int, str]], word: str
+) -> tuple[str | None, str]:
+    """给领域词取 98 版编码，返回 (编码, 失败原因)。
+
+    多字词按 make_word_code 的规则拼码；单字没有 86 编码可参照，
+    直接取 98 表中的全码（最长编码）。
+    """
+    if len(word) == 1:
+        codes = index.get(word)
+        if not codes:
+            return None, f"缺少单字「{word}」的 98 版编码"
+        return codes[max(codes)], ""
+    return make_word_code(index, word)
+
+
 def load_wanxiang_weights(paths: list[Path]) -> dict[str, int]:
     """读取万象词库，返回 {词: 权重}。
 
@@ -258,6 +305,36 @@ def load_wanxiang_weights(paths: list[Path]) -> dict[str, int]:
     if stats["duplicate"]:
         print(f"      万象词库重复词 {stats['duplicate']} 个，取最大权重")
     return weights
+
+
+def load_domain_words(path: Path) -> list[tuple[int, str]]:
+    """读取领域词表，返回 [(物理行号, 词)]。
+
+    每行一个词，按词去重（保留首次出现）；含空白（说明文字、多余列）的行
+    视为格式异常跳过。
+    """
+    words: list[tuple[int, str]] = []
+    seen: set[str] = set()
+    duplicated = 0
+    skipped = 0
+
+    for line_number, line in iter_data_lines(path):
+        word = line.strip()
+        if len(word.split()) != 1:
+            skipped += 1
+            continue
+        if word in seen:
+            duplicated += 1
+            continue
+        seen.add(word)
+        words.append((line_number, word))
+
+    print(f"      领域词表 {path.name}: {len(words)} 个词")
+    if duplicated:
+        print(f"      领域词表重复 {duplicated} 个，保留首次出现")
+    if skipped:
+        print(f"      领域词表跳过 {skipped} 行格式异常")
+    return words
 
 
 def load_gsc_level1(path: Path) -> set[str]:
@@ -338,9 +415,72 @@ def generate_short_codes(
     return len(new_rows), len(words)
 
 
+def build_domain_words(
+    conn: sqlite3.Connection,
+    domain_words: list[tuple[int, str]],
+    wanxiang_weights: dict[str, int],
+) -> tuple[int, list[ManualItem], Counter[str]]:
+    """把领域词追加到 wubi_dict，返回 (新增行数, 人工处理项, 统计)。
+
+    领域词没有 86 版编码，wubi86_code / wubi86_code_length 留空；
+    weight 用 DOMAIN_WEIGHT，line_number 接在基础词库之后并按词表顺序递增。
+    已经有 98 编码的词跳过，避免重复词条；无法编码的列入人工处理清单。
+    """
+    index = load_wubi98_index(conn)
+    existing = {
+        word
+        for (word,) in conn.execute(
+            "SELECT DISTINCT word FROM wubi_dict WHERE wubi98_code IS NOT NULL"
+        )
+    }
+    line_number = conn.execute(
+        "SELECT COALESCE(MAX(line_number), 0) FROM wubi_dict"
+    ).fetchone()[0]
+
+    rows = []
+    manual: list[ManualItem] = []
+    stats: Counter[str] = Counter()
+
+    for source_line, word in domain_words:
+        if word in existing:
+            stats["duplicated"] += 1
+            continue
+        code, reason = make_domain_code(index, word)
+        if code is None:
+            manual.append(("领域词", source_line, word, "", 0, reason))
+            continue
+
+        line_number += 1
+        wanxiang_weight = wanxiang_weights.get(word)
+        if wanxiang_weight is not None:
+            stats["wanxiang_filled"] += 1
+        rows.append(
+            (
+                word,
+                line_number,
+                DOMAIN_WEIGHT,
+                None,
+                None,
+                code,
+                len(code),
+                wanxiang_weight,
+            )
+        )
+
+    conn.executemany(
+        "INSERT INTO wubi_dict (word, line_number, weight,"
+        " wubi86_code, wubi86_code_length,"
+        " wubi98_code, wubi98_code_length, wanxiang_weight, fixed)"
+        " VALUES (?, ?, ?, ?, ?, ?, ?, ?, NULL)",
+        rows,
+    )
+    return len(rows), manual, stats
+
+
 def build_wubi_dict(
     conn: sqlite3.Connection,
     path: Path,
+    domain_words: list[tuple[int, str]],
     wanxiang_weights: dict[str, int],
     level1_words: set[str],
 ) -> list[ManualItem]:
@@ -379,23 +519,14 @@ def build_wubi_dict(
 
         if len(word) == 1:
             # 单字：同长度查表 > 截取更长编码 > 采用更短编码
-            codes = index.get(word, {})
-            wubi98_code = codes.get(wubi86_code_length)
-            if wubi98_code is not None:
-                stats["single_lookup"] += 1
-            elif codes and max(codes) > wubi86_code_length:
-                wubi98_code = codes[max(codes)][:wubi86_code_length]
-                stats["single_truncated"] += 1
-            elif codes:
-                # 98 表里最长的那条（全码）更短，直接采用
-                wubi98_code = codes[max(codes)]
-                wubi98_code_length = len(wubi98_code)
-                stats["single_shorter"] += 1
-            else:
+            wubi98_code, wubi98_code_length, result = resolve_single_code(
+                index, word, wubi86_code_length
+            )
+            if result == "missing":
                 hint = (
                     "、".join(
                         f"{code}({length})"
-                        for length, code in sorted(codes.items())
+                        for length, code in sorted(index.get(word, {}).items())
                     )
                     or "无"
                 )
@@ -410,6 +541,8 @@ def build_wubi_dict(
                     )
                 )
                 stats["manual_single"] += 1
+            else:
+                stats[f"single_{result}"] += 1
         else:
             # 多字词：用各单字 98 版全码拼码
             word_code, reason = make_word_code(index, word)
@@ -465,6 +598,10 @@ def build_wubi_dict(
         " VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
         rows,
     )
+    domain_rows, domain_manual, domain_stats = build_domain_words(
+        conn, domain_words, wanxiang_weights
+    )
+    manual.extend(domain_manual)
     short_rows, short_words = generate_short_codes(conn, level1_words)
     conn.execute(FIXED_SQL)
 
@@ -473,7 +610,7 @@ def build_wubi_dict(
         " FROM wubi_dict"
     ).fetchone()
 
-    print(f"[2/3] 词库：写入 {len(rows)} 行")
+    print(f"[2/3] 词库：基础 {len(rows)} 行，领域 {domain_rows} 行")
     print(
         f"      单字得到 98 编码 "
         f"{stats['single_lookup'] + stats['single_truncated'] + stats['single_shorter']} 行"
@@ -487,6 +624,12 @@ def build_wubi_dict(
     print(
         f"      填入万象权重 {stats['wanxiang_filled']} 行"
         f"（留空 {len(rows) - stats['wanxiang_filled']} 行）"
+    )
+    print(
+        f"      领域词新增 {domain_rows} 行"
+        f"（已有 98 编码 {domain_stats['duplicated']} 个，"
+        f"无法编码 {len(domain_manual)} 个，"
+        f"填入万象权重 {domain_stats['wanxiang_filled']} 行）"
     )
     print(
         f"      生成一级字简码 {short_rows} 行"
@@ -515,6 +658,7 @@ def write_manual_report(path: Path, manual: list[ManualItem]) -> None:
     lines = [
         "# 98 版五笔编码人工处理清单",
         "# 类型\t行号\t字/词\twubi86_code\twubi98_code_length\t说明",
+        "# 领域词的行号来自领域词表 data/it/words.txt，无 86 编码",
     ]
     for kind, line_number, word, code86, target_length, note in manual:
         lines.append(
@@ -526,10 +670,11 @@ def write_manual_report(path: Path, manual: list[ManualItem]) -> None:
 def print_manual(manual: list[ManualItem], report_path: Path) -> None:
     singles = [item for item in manual if item[0] == "单字"]
     words = [item for item in manual if item[0] == "多字词"]
+    domains = [item for item in manual if item[0] == "领域词"]
 
     print(
         f"[3/3] 需人工处理 {len(manual)} 行"
-        f"（单字 {len(singles)}，多字词 {len(words)}）"
+        f"（单字 {len(singles)}，多字词 {len(words)}，领域词 {len(domains)}）"
     )
     print(f"      清单已写入：{report_path}")
 
@@ -540,6 +685,10 @@ def print_manual(manual: list[ManualItem], report_path: Path) -> None:
     if words:
         print("      多字词（行号\t词\t86编码\t目标长度\t原因）：")
         for _, line_number, word, code86, target_length, note in words:
+            print(f"        {line_number}\t{word}\t{code86}\t{target_length}\t{note}")
+    if domains:
+        print("      领域词（行号\t词\t86编码\t目标长度\t原因）：")
+        for _, line_number, word, code86, target_length, note in domains:
             print(f"        {line_number}\t{word}\t{code86}\t{target_length}\t{note}")
 
 
@@ -556,11 +705,13 @@ def main(argv: list[str] | None = None) -> int:
     chars_path = args.data_dir / CHARS_FILENAME
     dict_path = args.data_dir / DICT_FILENAME
     level1_path = args.data_dir / GSC_LEVEL1_PATH
-    for path in (chars_path, dict_path, level1_path):
+    domain_path = args.data_dir / DOMAIN_PATH
+    for path in (chars_path, dict_path, level1_path, domain_path):
         if not path.is_file():
             parser.error(f"找不到输入文件: {path}")
 
     level1_words = load_gsc_level1(level1_path)
+    domain_words = load_domain_words(domain_path)
 
     wanxiang_paths = sorted(
         (args.data_dir / WANXIANG_DIRNAME).glob(WANXIANG_GLOB)
@@ -575,7 +726,7 @@ def main(argv: list[str] | None = None) -> int:
             conn.executescript(SCHEMA_SQL)
             build_wubi98_code(conn, chars_path)
             manual = build_wubi_dict(
-                conn, dict_path, wanxiang_weights, level1_words
+                conn, dict_path, domain_words, wanxiang_weights, level1_words
             )
     finally:
         conn.close()

@@ -1,0 +1,2 @@
+https://github.com/EarsEyesMouth/computerese-cross-references/blob/master/README.md
+https://github.com/thunlp/THUOCL/blob/master/data/THUOCL_IT.txt

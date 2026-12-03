@@ -1,5 +1,6 @@
 # 98 版五笔编码人工处理清单
 # 类型	行号	字/词	wubi86_code	wubi98_code_length	说明
+# 领域词的行号来自领域词表 data/it/words.txt，无 86 编码
 单字	1157		aghg	4	98 已有编码：无
 多字词	1614	AirPods	airp	4	缺少单字「A」的 98 版编码
 多字词	1615	AirPods Pro	airp	4	缺少单字「A」的 98 版编码
