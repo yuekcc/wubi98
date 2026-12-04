@@ -28,9 +28,13 @@
    人工处理清单。
 4. 读取 data/wanxiang-dict/*.dict.yaml（万象词库），按词把权重写入
    wubi_dict.wanxiang_weight；万象词库中没有的词留空（NULL）。
-5. 计算 wubi_dict.fixed（修正后的权重）：对同一个 wubi98_code 的所有词条，
-   按 wanxiang_weight 从大到小排序，万象权重最大的编号 n（组内词条数），
-   最小的编号 1，即越常用 fixed 越大。
+5. 读取 data/简码/ 下的一级、二级、三级简码表，把「字 + 简码」对应的
+   wubi_dict.short_code_level 写成简码级别（一级 1、二级 2、三级 3，
+   其余 0，只处理单字）：同一个简码编码下，简码表指定的字是首选候选。
+6. 计算 wubi_dict.fixed（修正后的权重）：对同一个 wubi98_code 的所有词条，
+   先按 short_code_level 排序（简码表里的字排在前面），再按 wanxiang_weight
+   从大到小排序，万象权重最大的编号 n（组内词条数），最小的编号 1，
+   即越常用 fixed 越大。
    权重为空的排在同组末尾，权重相同按行号；无 98 编码的词条 fixed 为 NULL。
 
 人工处理清单会打印到终端，并写入数据库同目录的 wubi98_manual.txt。
@@ -62,6 +66,14 @@ DOMAIN_PATH = Path("it") / "words.txt"
 
 # 简码只对《通用规范汉字表》一级字生成
 GSC_LEVEL1_PATH = Path("通用规范用字清单") / "gsc_level_1.txt"
+
+# 简码表（相对 data 目录），每行「字<TAB>简码」。顺序即简码级别：
+# 一级简码 1 键、二级简码 2 键、三级简码 3 键，写入 wubi_dict.short_code_level。
+SHORT_CODE_PATHS = (
+    Path("简码") / "常用字-一级简码.txt",
+    Path("简码") / "常用字-二级简码.txt",
+    Path("简码") / "常用字-三级简码.txt",
+)
 
 # 万象词库目录（相对 data 目录），目录内所有 *.dict.yaml 都会读取
 WANXIANG_DIRNAME = "wanxiang-dict"
@@ -98,6 +110,7 @@ CREATE TABLE wubi_dict (
     wubi98_code        TEXT,
     wubi98_code_length INTEGER,
     wanxiang_weight    INTEGER,
+    short_code_level   INTEGER NOT NULL DEFAULT 0,
     fixed              INTEGER
 );
 
@@ -105,15 +118,29 @@ CREATE INDEX idx_wubi98_code_word_len
     ON wubi98_code (word, wubi98_code_length);
 """
 
-# 同一个 98 编码下的词条按万象权重从大到小依次编号 n、n-1、…、1 作为 fixed，
-# 万象权重最大的 fixed 最大（组内词条数），越常用权重越高。
+# 把简码表的级别标到 wubi_dict.short_code_level：按「字 + 98 编码」匹配，
+# 只处理单字；简码表里没有的「字 + 编码」留 0。
+SHORT_CODE_LEVEL_SQL = """
+UPDATE wubi_dict
+SET short_code_level = COALESCE(
+    (SELECT level FROM short_code
+      WHERE short_code.word = wubi_dict.word
+        AND short_code.wubi98_code = wubi_dict.wubi98_code),
+    0)
+WHERE length(word) = 1;
+"""
+
+# 同一个 98 编码下的词条先排简码表的字（一级、二级、三级简码），再按万象
+# 权重从大到小依次编号 n、n-1、…、1 作为 fixed；越靠前的 fixed 越大，
+# 组内最大值等于该组的词条数。
 # SQLite 的 ORDER BY ... DESC 会把 NULL 排在同组末尾，对应的 fixed 最小。
 FIXED_SQL = """
 WITH ranked AS (
     SELECT ID,
            ROW_NUMBER() OVER (
                PARTITION BY wubi98_code
-               ORDER BY wanxiang_weight DESC, line_number, ID
+               ORDER BY short_code_level > 0 DESC, short_code_level,
+                        wanxiang_weight DESC, line_number, ID
            ) AS position,
            COUNT(*) OVER (PARTITION BY wubi98_code) AS total
     FROM wubi_dict
@@ -357,6 +384,79 @@ def load_gsc_level1(path: Path) -> set[str]:
     return chars
 
 
+def load_short_code_levels(data_dir: Path) -> dict[tuple[str, str], int]:
+    """读取一级/二级/三级简码表，返回 {(字, 简码): 级别}。
+
+    文件顺序即级别：一级 1、二级 2、三级 3。只收单字；同一个「字 + 编码」
+    出现多次时保留最小的级别。
+    """
+    levels: dict[tuple[str, str], int] = {}
+    skipped = 0
+    for level, relative_path in enumerate(SHORT_CODE_PATHS, 1):
+        path = data_dir / relative_path
+        count = 0
+        for _line_number, line in iter_data_lines(path):
+            fields = line.split("\t")
+            if len(fields) != 2:
+                skipped += 1
+                continue
+            word, code = fields[0].strip(), fields[1].strip()
+            if len(word) != 1 or not code:
+                skipped += 1
+                continue
+            count += 1
+            previous = levels.get((word, code))
+            if previous is None or level < previous:
+                levels[(word, code)] = level
+        print(f"      简码表 {path.name}: {count} 条（{level} 级）")
+
+    if skipped:
+        print(f"      简码表跳过 {skipped} 行格式异常")
+    return levels
+
+
+def apply_short_code_levels(
+    conn: sqlite3.Connection, levels: dict[tuple[str, str], int]
+) -> tuple[Counter[int], int]:
+    """把简码级别写入 wubi_dict.short_code_level。
+
+    返回 (各级简码对应的单字行数, 简码表未命中的条目数)。只匹配单字；
+    简码表中有「字 + 编码」但词库里没有对应行时只统计（例如词库只覆盖
+    86 词库出现的字），不新增行。
+    """
+    conn.execute(
+        """CREATE TEMP TABLE short_code (
+               word TEXT NOT NULL,
+               wubi98_code TEXT NOT NULL,
+               level INTEGER NOT NULL
+           )"""
+    )
+    conn.executemany(
+        "INSERT INTO short_code (word, wubi98_code, level) VALUES (?, ?, ?)",
+        [(word, code, level) for (word, code), level in levels.items()],
+    )
+    conn.execute(SHORT_CODE_LEVEL_SQL)
+
+    counts = Counter(
+        dict(
+            conn.execute(
+                "SELECT short_code_level, COUNT(*) FROM wubi_dict"
+                " WHERE length(word) = 1 AND short_code_level > 0"
+                " GROUP BY short_code_level"
+            )
+        )
+    )
+    matched = conn.execute(
+        "SELECT COUNT(*) FROM short_code"
+        " WHERE EXISTS ("
+        "   SELECT 1 FROM wubi_dict"
+        "    WHERE length(wubi_dict.word) = 1"
+        "      AND wubi_dict.word = short_code.word"
+        "      AND wubi_dict.wubi98_code = short_code.wubi98_code)"
+    ).fetchone()[0]
+    return counts, len(levels) - matched
+
+
 def generate_short_codes(
     conn: sqlite3.Connection, level1_words: set[str]
 ) -> tuple[int, int]:
@@ -483,6 +583,7 @@ def build_wubi_dict(
     domain_words: list[tuple[int, str]],
     wanxiang_weights: dict[str, int],
     level1_words: set[str],
+    short_code_levels: dict[tuple[str, str], int],
 ) -> list[ManualItem]:
     """把 86 版词库写入 wubi_dict 表，并按规则补充 98 版编码。"""
     index = load_wubi98_index(conn)
@@ -603,6 +704,7 @@ def build_wubi_dict(
     )
     manual.extend(domain_manual)
     short_rows, short_words = generate_short_codes(conn, level1_words)
+    short_counts, short_unmatched = apply_short_code_levels(conn, short_code_levels)
     conn.execute(FIXED_SQL)
 
     fixed_rows, fixed_groups, max_fixed = conn.execute(
@@ -634,6 +736,11 @@ def build_wubi_dict(
     print(
         f"      生成一级字简码 {short_rows} 行"
         f"（{short_words} 个字，weight 默认 {SHORT_CODE_WEIGHT}）"
+    )
+    print(
+        f"      简码首选字（short_code_level）：一级 {short_counts[1]} 行，"
+        f"二级 {short_counts[2]} 行，三级 {short_counts[3]} 行"
+        f"（简码表未命中 {short_unmatched} 条）"
     )
     print(
         f"      修正权重 fixed：{fixed_rows} 行，{fixed_groups} 个编码分组"
@@ -706,12 +813,14 @@ def main(argv: list[str] | None = None) -> int:
     dict_path = args.data_dir / DICT_FILENAME
     level1_path = args.data_dir / GSC_LEVEL1_PATH
     domain_path = args.data_dir / DOMAIN_PATH
-    for path in (chars_path, dict_path, level1_path, domain_path):
+    short_code_paths = [args.data_dir / path for path in SHORT_CODE_PATHS]
+    for path in (chars_path, dict_path, level1_path, domain_path, *short_code_paths):
         if not path.is_file():
             parser.error(f"找不到输入文件: {path}")
 
     level1_words = load_gsc_level1(level1_path)
     domain_words = load_domain_words(domain_path)
+    short_code_levels = load_short_code_levels(args.data_dir)
 
     wanxiang_paths = sorted(
         (args.data_dir / WANXIANG_DIRNAME).glob(WANXIANG_GLOB)
@@ -726,7 +835,12 @@ def main(argv: list[str] | None = None) -> int:
             conn.executescript(SCHEMA_SQL)
             build_wubi98_code(conn, chars_path)
             manual = build_wubi_dict(
-                conn, dict_path, domain_words, wanxiang_weights, level1_words
+                conn,
+                dict_path,
+                domain_words,
+                wanxiang_weights,
+                level1_words,
+                short_code_levels,
             )
     finally:
         conn.close()
