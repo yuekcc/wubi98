@@ -8,7 +8,8 @@
 2. 从 wubi98.tsv 读出词条，生成 `<字>\\t<编码>\\t<权重>` 行，替换
    dist/wubi98-jidian-for-windinput-2.0/wubi98_jidian/wubi98_jidian.dict.yaml
    中的 {{dict}} 占位。
-   TSV 列：word / wubi98_code / weight / wanxiang_weight / fixed。
+   TSV 列：word / wubi98_code / weight / wanxiang_weight / short_code_level。
+   fixed 在同编码组内动态重算（简码首选字优先，再按万象权重降序），
    输出权重 = weight * 10 + fixed。
 
 用法：
@@ -34,12 +35,43 @@ DICT_PLACEHOLDER = "{{dict}}"
 def iter_dict_rows(dict_path: Path):
     """从 TSV 产出 (字/词, 98 版编码, 权重)。
 
-    输出权重 = weight * 10 + fixed（fixed 为同 98 编码下的名次：简码首选字在前，
-    再按万象权重排序）。"""
-    lines = dict_path.read_text(encoding="utf-8").splitlines()
-    for line in lines[1:]:  # 跳过表头
-        word, code, weight, _wanxiang_weight, fixed = line.split("\t")
-        yield word, code, int(weight) * 10 + int(fixed)
+    fixed 在同编码组内动态重算：简码首选字优先（一级 < 二级 < 三级），
+    再按万象权重降序（空值排末尾），同权重按 TSV 行序；
+    名次 n 对应 fixed = 组内条数 - n + 1（越靠前 fixed 越大）。
+    输出权重 = weight * 10 + fixed。"""
+    rows = []
+    for line in dict_path.read_text(encoding="utf-8").splitlines()[1:]:  # 跳过表头
+        word, code, weight, wanxiang_weight, short_code_level = line.split("\t")
+        rows.append((
+            word,
+            code,
+            int(weight),
+            int(wanxiang_weight) if wanxiang_weight else None,
+            int(short_code_level),
+        ))
+
+    groups: dict[str, list[int]] = {}
+    for index, row in enumerate(rows):
+        groups.setdefault(row[1], []).append(index)
+
+    fixed_by_index: dict[int, int] = {}
+    for _code, indexes in groups.items():
+        ranked = sorted(
+            indexes,
+            key=lambda i: (
+                rows[i][4] == 0,     # 简码首选字（level > 0）优先
+                rows[i][4],          # 一级 1 < 二级 2 < 三级 3
+                rows[i][3] is None,  # 空万象权重排末尾
+                -(rows[i][3] or 0),  # 万象权重降序
+                # 同 key 时依赖稳定排序，保持 TSV 原有顺序
+            ),
+        )
+        total = len(ranked)
+        for rank, index in enumerate(ranked, start=1):
+            fixed_by_index[index] = total - rank + 1
+
+    for index, (word, code, weight, _wanxiang, _level) in enumerate(rows):
+        yield word, code, weight * 10 + fixed_by_index[index]
 
 
 def render_dict(dict_path: Path) -> tuple[str, int]:
